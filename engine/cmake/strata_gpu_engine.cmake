@@ -1297,6 +1297,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(lora_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(lora_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME lora_parity COMMAND lora_parity)
+  # The same kernels on the output head's slot at the Qwen4-35B-A3B head shape (2048 -> 248320, rank 37 + 8).
+  add_executable(lora_head_parity src/kernels/lora_head_parity.cpp)
+  target_include_directories(lora_head_parity PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(lora_head_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME lora_head_parity COMMAND lora_head_parity)
+  set_tests_properties(lora_head_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 
   # The rewritten per-hit and grouped expert kernels vs the previous ones, bitwise (GPU, synthetic, no model).
   # `--bench` adds previous/new timings on engine-like shapes.

@@ -9,7 +9,9 @@
 //
 //   y <- y + s B (A x)        A = lora_a (rank x n_in), B = lora_b (n_out x rank), s = scale * alpha / rank
 //
-// exactly llama.cpp's `llm_build_lora_mm` (alpha 0: s = scale).  Several files are summed: their ranks are stacked,
+// exactly llama.cpp's `llm_build_lora_mm` (alpha 0: s = scale).  The same holds for the output head (`output.weight`,
+// n_embd -> n_vocab, on the final mixer's output that the head reads): its slot follows the layers' (LoraTarget).
+// Several files are summed: their ranks are stacked,
 // each B already multiplied by its own s.  A and B stay fp32 on every device that runs the layer (tens of MB), the
 // products are fp32.  Off unless an adapter is loaded; a loaded one is switched per request through a device flag,
 // so the captured graphs are the same either way.  With the flag off the projection's output is untouched: the
@@ -54,21 +56,41 @@ inline bool LoraLayerHost::stack(int64_t in, int64_t out, int64_t r, float s,
     return true;
 }
 
+/// What a table slot adapts.  Slot `target * n_layers + layer`: target 0 keeps the slot = the layer (the mixer's
+/// output projection, ssm_out / attn_output), the output head is one slot, lora_slot(LoraTarget::kHead).
+enum class LoraTarget : int64_t {
+    kMixerOut = 0,   ///< blk.<l>.ssm_out.weight (GDN) / blk.<l>.attn_output.weight (QSA)
+    kHead = 1,       ///< output.weight (n_embd -> n_vocab), layer 0 only
+    kDraftHead = 2,  ///< the MTP draft head's rows of output.weight (its token subset), made by lora_add_rows
+    kCount = 3,
+};
+
 struct Lora {
     bool loaded = false;
-    int64_t rank_max = 0;          ///< the largest summed rank of any layer
-    std::vector<bool> adapted;     ///< per layer: an adapter on its output projection
-    /// Layer l's output projection is followed by the adapter.  Decided at load time, never per request: it adds
-    /// kernels to the graphs, so the graphs depend on it.
-    bool covers(int64_t l) const { return loaded && l >= 0 && l < (int64_t) adapted.size() && adapted[(size_t) l]; }
+    int64_t rank_max = 0;          ///< the largest summed rank of any slot
+    int64_t n_layers = 0;          ///< slots per target
+    std::vector<bool> adapted;     ///< per slot: an adapter there
+    std::vector<int64_t> n_out;    ///< per slot: the rows it adds to (0 where none)
+    /// Slot `slot` (a layer's output projection, see LoraTarget) is followed by the adapter.  Decided at load time,
+    /// never per request: it adds kernels to the graphs, so the graphs depend on it.
+    bool covers(int64_t slot) const { return loaded && slot >= 0 && slot < (int64_t) adapted.size() && adapted[(size_t) slot]; }
+    int64_t slot(LoraTarget t, int64_t layer = 0) const { return (int64_t) t * n_layers + layer; }
+    bool covers(LoraTarget t, int64_t layer = 0) const { return loaded && covers(slot(t, layer)); }
 };
 
 /// The loaded adapter (empty until `lora_upload`).
 const Lora& lora();
 
-/// Upload the adapter built by the loader (`layers` has n_layers entries; rank 0 = none there).  Starts ON.  Once,
-/// before any graph is captured (the graphs hold the tables' addresses).
-bool lora_upload(const std::vector<LoraLayerHost>& layers, std::string& err);
+/// Upload the adapter built by the loader (`slots` has n_layers * k entries, k <= LoraTarget::kCount, laid out as
+/// LoraTarget says; rank 0 = none there).  Starts ON.  Once, before any graph is captured (the graphs hold the
+/// tables' addresses).  The first form: the mixers' output projections only (n_layers = slots.size()).
+bool lora_upload(const std::vector<LoraLayerHost>& slots, std::string& err);
+bool lora_upload(const std::vector<LoraLayerHost>& slots, int64_t n_layers, std::string& err);
+
+/// A slot whose B is `src`'s rows `rows` (A the same): the MTP draft head, which reads a subset of output.weight's rows,
+/// gets the head's adapter on the same rows.  No-op (true) when `src` is not covered.  Before any graph that applies
+/// `dst` is captured; again with the same rows is a no-op.
+bool lora_add_rows(LoraTarget dst, LoraTarget src, const std::vector<int32_t>& rows, std::string& err);
 
 /// A layer split: put the loaded adapter's tables on the CURRENT device too (lora_apply uses the tables of the
 /// device it runs on).  No-op without an adapter or when this device has them already.
@@ -85,7 +107,7 @@ uint64_t lora_device_bytes();
 uint64_t lora_device_bytes(const std::vector<LoraLayerHost>& layers);
 
 /// y[t * ldy + o] += s B (A x[t * ldx + :]) for t < n, o < n_out, gated by the device flag (off: nothing written).
-/// No-op for a layer the adapter does not cover.  ldx / ldy 0 = dense rows.  Capturable for n <= kLoraCaptureTokens
+/// `layer` is the slot (Lora::slot; a layer's own number for its mixer output).  No-op for a slot the adapter does not cover.  ldx / ldy 0 = dense rows.  Capturable for n <= kLoraCaptureTokens
 /// (two kernels per 8 tokens through the layer's own scratch, the second a programmatic dependent launch where
 /// the device has it; no host sync); a longer eager call runs two tiled
 /// products through a per-stream scratch grown on demand.
