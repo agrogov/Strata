@@ -348,16 +348,27 @@ void apply(int64_t layer, const XT* x, int64_t ldx, int64_t n, float* y, int64_t
 const Lora& lora() { return g_lora; }
 
 bool lora_upload(const std::vector<LoraLayerHost>& layers, std::string& err) {
+    return lora_upload(layers, (int64_t) layers.size(), err);
+}
+
+bool lora_upload(const std::vector<LoraLayerHost>& layers, int64_t n_layers, std::string& err) {
     if (g_lora.loaded) { err = "lora: an adapter is already loaded"; return false; }
+    if (n_layers < 1 || layers.size() % (size_t) n_layers != 0 ||
+        layers.size() > (size_t) n_layers * (size_t) LoraTarget::kCount) {
+        err = "lora: " + std::to_string(layers.size()) + " slots for " + std::to_string((long long) n_layers) + " layers";
+        return false;
+    }
     g_host.assign(layers.size(), LayerHost{});
     Lora l;
+    l.n_layers = n_layers;
     l.adapted.assign(layers.size(), false);
+    l.n_out.assign(layers.size(), 0);
     for (size_t i = 0; i < layers.size(); ++i) {
         const LoraLayerHost& src = layers[i];
         if (src.rank == 0) continue;
         if (src.rank < 0 || src.rank > kLoraMaxRank || src.n_in < 1 || src.n_out < 1 ||
             src.a.size() != (size_t) (src.rank * src.n_in) || src.b.size() != (size_t) (src.n_out * src.rank)) {
-            err = "lora: bad tables for layer " + std::to_string(i);
+            err = "lora: bad tables for slot " + std::to_string(i);
             g_host.clear();
             return false;
         }
@@ -368,13 +379,58 @@ bool lora_upload(const std::vector<LoraLayerHost>& layers, std::string& err) {
         for (int64_t o = 0; o < src.n_out; ++o)
             for (int64_t r = 0; r < src.rank; ++r) h.bt[(size_t) (r * src.n_out + o)] = src.b[(size_t) (o * src.rank + r)];
         l.adapted[i] = true;
+        l.n_out[i] = src.n_out;
         l.rank_max = std::max(l.rank_max, src.rank);
     }
-    if (l.rank_max == 0) { err = "lora: the adapter covers no layer"; g_host.clear(); return false; }
+    if (l.rank_max == 0) { err = "lora: the adapter covers no projection"; g_host.clear(); return false; }
     g_on_host = true;
     if (!upload_here(err)) { g_host.clear(); return false; }
     l.loaded = true;
     g_lora = l;
+    return true;
+}
+
+bool lora_add_rows(LoraTarget dst, LoraTarget src, const std::vector<int32_t>& rows, std::string& err) {
+    if (!g_lora.covers(src)) return true;
+    const int64_t ds = g_lora.slot(dst), ss = g_lora.slot(src);
+    if (ds < 0 || ds >= (int64_t) g_host.size() || ds == ss) { err = "lora: no slot for the rows"; return false; }
+    const LayerHost& sh = g_host[(size_t) ss];
+    if (g_lora.covers(ds)) {
+        if (g_host[(size_t) ds].n_out == (int64_t) rows.size()) return true;   // the same subset again (another drafter)
+        err = "lora: the draft head's rows differ from the first drafter's";
+        return false;
+    }
+    LayerHost h;
+    h.rank = sh.rank; h.n_in = sh.n_in; h.n_out = (int64_t) rows.size();
+    h.a = sh.a;
+    h.bt.resize((size_t) (h.rank * h.n_out));
+    for (int64_t i = 0; i < h.n_out; ++i) {
+        const int32_t row = rows[(size_t) i];
+        if (row < 0 || row >= sh.n_out) { err = "lora: row " + std::to_string(row) + " is past the head's " + std::to_string(sh.n_out); return false; }
+        for (int64_t r = 0; r < h.rank; ++r) h.bt[(size_t) (r * h.n_out + i)] = sh.bt[(size_t) (r * sh.n_out + row)];
+    }
+    int prev = 0;
+    cudaGetDevice(&prev);
+    for (int d = 0; d < kDevices; ++d) {   // every device that holds the tables gets this slot too
+        DevTables& t = g_dev[d];
+        if (!t.ready()) continue;
+        cudaSetDevice(d);
+        LayerDev& ld = t.layers[(size_t) ds];
+        const bool ok = cudaMalloc(&ld.a, h.a.size() * sizeof(float)) == cudaSuccess &&
+                        cudaMalloc(&ld.bt, h.bt.size() * sizeof(float)) == cudaSuccess &&
+                        cudaMalloc(&ld.h, (size_t) SMALL_N * h.rank * sizeof(float)) == cudaSuccess &&
+                        cudaMemcpy(ld.a, h.a.data(), h.a.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+                        cudaMemcpy(ld.bt, h.bt.data(), h.bt.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess;
+        if (!ok) {
+            cudaSetDevice(prev);
+            err = "lora: device allocation failed (draft head rows)";
+            return false;
+        }
+    }
+    cudaSetDevice(prev);
+    g_host[(size_t) ds] = std::move(h);
+    g_lora.adapted[(size_t) ds] = true;
+    g_lora.n_out[(size_t) ds] = (int64_t) rows.size();
     return true;
 }
 
